@@ -1,3 +1,6 @@
+// ── "use client" directive ─────────────────────────────────────────────────────
+// Recharts (BarChart, ResponsiveContainer) renders SVG elements and uses
+// ResizeObserver for responsiveness — both require a browser DOM.
 'use client';
 
 import { useState, useEffect, useCallback, type FC } from 'react';
@@ -14,8 +17,21 @@ import {
 
 type Interval = '24h' | '7d' | '30d';
 
+// ── StageKey: the 5 stages of the logistics funnel ────────────────────────────
+// windowFunnel in ClickHouse counts unique packages that pass through each
+// successive stage within a sliding time window. The stages follow the
+// standard logistics lifecycle:
+//   created → picked_up → in_transit → out_for_delivery → delivered
+//
+// A package MUST pass through created to be counted in picked_up — this is
+// the core funnel property: each stage is a subset of the previous.
 type StageKey = 'created' | 'picked_up' | 'in_transit' | 'out_for_delivery' | 'delivered';
 
+// ── CourierFunnel: per-courier breakdown of funnel stages ──────────────────────
+// Each courier has its own funnel numbers. This allows comparing conversion
+// rates across couriers: e.g., "Courier A has 95% created→delivered, but
+// Courier B only 60%". Per-courier breakdown reveals operational bottlenecks
+// that aggregate numbers would hide.
 interface CourierFunnel {
   courier: string;
   created: number;
@@ -35,6 +51,17 @@ const INTERVALS: { key: Interval; label: string }[] = [
   { key: '30d', label: '30d' },
 ];
 
+// ── Stage color semantics ─────────────────────────────────────────────────────
+// Each stage gets a color that maps to its position in the lifecycle:
+//   🔵 #93c5fd (light blue) — Created: beginning, neutral/new
+//   🔷 #60a5fa (medium blue) — Picked Up: action started
+//   🟢 #2dd4bf (teal)       — In Transit: active movement (teal suggests motion)
+//   🟠 #fb923c (orange)     — Out for Delivery: near completion, urgency
+//   🟢 #22c55e (green)      — Delivered: success/completion
+//
+// The progression from blue→teal→orange→green follows a visual "heat map":
+// cold (start) → warm (progress) → hot (near end) → resolved (green).
+// This is intuitive even without reading the legend.
 const STAGE_COLORS: Record<StageKey, string> = {
   created: '#93c5fd',
   picked_up: '#60a5fa',
@@ -51,6 +78,10 @@ const STAGE_LABELS: Record<StageKey, string> = {
   delivered: 'Delivered',
 };
 
+// ── STAGE_ORDER defines the stacking order in the horizontal bar ──────────────
+// In a stacked bar, the first item in the array is the leftmost segment.
+// Since the funnel goes created → delivered, stacking in order means the bar
+// visually reads left-to-right as the lifecycle progresses.
 const STAGE_ORDER: StageKey[] = [
   'created',
   'picked_up',
@@ -63,6 +94,10 @@ const FunnelChart: FC<FunnelChartProps> = ({ refreshEnabled }) => {
   const [data, setData] = useState<CourierFunnel[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
+  // ── Default to 30d ─────────────────────────────────────────────────────────
+  // Funnels need enough time for packages to complete the full lifecycle.
+  // A 24h window may show zero delivered because delivery takes 2-3 days.
+  // 30d captures enough completed journeys for meaningful analysis.
   const [interval, setInterval_] = useState<Interval>('30d');
 
   const fetchData = useCallback(async (iv: Interval): Promise<void> => {
@@ -156,12 +191,39 @@ const FunnelChart: FC<FunnelChartProps> = ({ refreshEnabled }) => {
 
       <div style={styles.chartWrapper}>
         <ResponsiveContainer width="100%" height={280}>
+          {/*
+            ── Why horizontal stacked bar for windowFunnel ────────────────────
+            A funnel is inherently horizontal: each courier is a row, and the
+            bar length represents total packages. Horizontal layout (layout="vertical"
+            in Recharts, which swaps axes) is superior to vertical because:
+              • Courier names are text-heavy — horizontal labels are readable
+              • Stacked segments visually show funnel narrowing (created→delivered)
+              • Comparing courier bars horizontally is easier than vertically
+              • The left-to-right flow matches how we read lifecycle stages
+
+            ── Why stacked bars (not grouped) ────────────────────────────────
+            stackId="funnel" stacks all 5 stages into one bar per courier.
+            A grouped bar chart would put stages side by side, which:
+              • Doesn't show that delivered ≤ created (the funnel property)
+              • Makes it harder to compare total volume across couriers
+              • Wastes horizontal space on repeated courier labels
+            Stacked bars make the funnel narrowing immediately visible: if
+            a courier's bar has a short "delivered" segment relative to its
+            "created" segment, that's a problem you can see at a glance.
+          */}
           <BarChart
             data={data}
             layout="vertical"
             margin={{ top: 8, right: 8, left: 0, bottom: 0 }}
+            // barCategoryGap="20%" — spacing between courier bars. 20% creates
+            // enough separation to distinguish rows without wasting space.
             barCategoryGap="20%"
           >
+            {/*
+              horizontal={false} — only vertical grid lines. Since this is a
+              horizontal bar chart, vertical grid lines help compare segment
+              lengths across couriers.
+            */}
             <CartesianGrid strokeDasharray="3 3" stroke="#21262d" horizontal={false} />
             <XAxis
               type="number"
@@ -175,6 +237,8 @@ const FunnelChart: FC<FunnelChartProps> = ({ refreshEnabled }) => {
               tick={{ fontSize: 12, fill: '#e1e4e8' }}
               axisLine={false}
               tickLine={false}
+              // width={100} — fixed width for courier names. Prevents layout
+              // shift when couriers with different name lengths load.
               width={100}
             />
             <Tooltip
@@ -194,6 +258,14 @@ const FunnelChart: FC<FunnelChartProps> = ({ refreshEnabled }) => {
               wrapperStyle={{ fontSize: '12px', color: '#8b949e', paddingTop: '8px' }}
               formatter={(value: string) => STAGE_LABELS[value as StageKey] ?? value}
             />
+            {/*
+              ── Dynamic Bar generation from STAGE_ORDER ─────────────────────
+              Each stage is a <Bar> with the same stackId="funnel". The fill
+              color comes from STAGE_COLORS[stage]. The radius is only applied
+              to the last (rightmost) segment ('delivered') to give the bar
+              a rounded end — intermediate segments have square edges so they
+              stack seamlessly.
+            */}
             {STAGE_ORDER.map((stage) => (
               <Bar
                 key={stage}

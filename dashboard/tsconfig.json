@@ -1,34 +1,363 @@
 {
+  /**
+   * TypeScript compiler configuration for the Logistics CDC Dashboard.
+   *
+   * Philosophy: This PoC dashboard queries a ClickHouse analytical database where
+   * a single misspelled column name or a forgotten null-check could silently return
+   * wrong data. The stricter the compiler, the fewer runtime surprises.
+   *
+   * Every strict flag below was deliberately chosen for a data-analytics context:
+   * undefined values in a KPI card, missing function returns in an API route,
+   * or an unchecked index access on a query result array — each would produce
+   * a misleading dashboard without TypeScript catching it at compile time.
+   */
   "compilerOptions": {
+    /**
+     * target: ES2017
+     *
+     * Compiles down to ES2017 (ES8). Why not ES2022 or ESNext?
+     *
+     *   - Next.js's own bundler handles the final output target — this setting
+     *     controls the intermediate syntax for type-checking only.
+     *   - ES2017 supports async/await natively (no need to down-level emit to
+     *     generators + yield), which all our API route handlers use.
+     *   - Avoids unnecessary polyfills that newer targets would skip, while
+     *     being old enough that no browser or Node.js 20 runtime needs them.
+     *   - ES2017 is the last version before ES2018 introduced object rest/spread
+     *     — but again, this is about type-checking emission, not the final bundle.
+     */
     "target": "ES2017",
+
+    /**
+     * lib: ["dom", "dom.iterable", "esnext"]
+     *
+     * Tells TypeScript which standard library typings to include:
+     *   - dom: HTMLElement, document, fetch, window — needed because this is a
+     *     Next.js app with React client components rendering in the browser.
+     *   - dom.iterable: NodeListOf, HTMLCollection iteration support.
+     *   - esnext: Latest ECMAScript features (Promise.allSettled, String.matchAll,
+     *     BigInt, etc.). "esnext" is intentional here — the Next.js bundler
+     *     polyfills whatever it needs, so we get the widest type coverage.
+     */
     "lib": ["dom", "dom.iterable", "esnext"],
+
+    /**
+     * allowJs: true
+     *
+     * Allows .js files in the project. Next.js uses .js for config files
+     * (next.config.js, postcss.config.js) and generates .js files in .next/.
+     * Without this, TypeScript would error on every next.config.js import.
+     */
     "allowJs": true,
+
+    /**
+     * skipLibCheck: true
+     *
+     * Skips type-checking of .d.ts declaration files in node_modules.
+     *
+     * WHY: Without this, TypeScript would check every @types/* package installed.
+     * The Recharts types (@types/recharts), for example, are notorious for
+     * internal type conflicts. Skipping lib check saves ~5 seconds of build time
+     * and avoids false positives from third-party type definitions.
+     *
+     * Trade-off: We lose detection of genuine incompatibilities between library
+     * types. For a PoC, this is acceptable. In production, you'd want this off
+     * and would fix type issues upstream or use patches.
+     */
     "skipLibCheck": true,
+
+    /**
+     * strict: true
+     *
+     * Master switch that enables ALL strict type-checking family flags:
+     *   - strictNullChecks
+     *   - strictFunctionTypes
+     *   - strictBindCallApply
+     *   - strictPropertyInitialization
+     *   - noImplicitAny
+     *   - noImplicitThis
+     *
+     * WHY all of them together for a CDC dashboard?
+     *
+     *   - strictNullChecks: A ClickHouse query can return null for any column.
+     *     If a reconnection event in JSON doesn't have a 'status' field, we need
+     *     TypeScript to scream about `package.status` being possibly undefined
+     *     before we try to render it in a Recharts <BarChart>.
+     *
+     *   - noImplicitAny: API response types should be explicit. When we write
+     *     `const data = await response.json()` and map over it, TypeScript must
+     *     know the shape. Implicit `any` would mask missing properties that
+     *     cause blank dashboard panels.
+     *
+     *   - strictFunctionTypes: Ensures callback signatures in array methods
+     *     (filter, map, reduce) are type-safe. Prevents subtle bugs where a
+     *     `(item: unknown) => boolean` callback is passed where `(item: T) => T`
+     *     is expected.
+     */
     "strict": true,
+
+    /**
+     * noUncheckedIndexedAccess: true
+     *
+     * When accessing array[index], appends `| undefined` to the result type.
+     *
+     * WHY for this project:
+     *
+     *   // WITHOUT this flag:
+     *   const row = queryResult[0];           // type: Row
+     *   renderKpi(row.deliveryCount);         // compiles fine
+     *
+     *   // WITH this flag:
+     *   const row = queryResult[0];           // type: Row | undefined
+     *   renderKpi(row.deliveryCount);         // COMPILE ERROR — row might be undefined
+     *
+     * ClickHouse queries CAN return empty results. When the materialized view
+     * hasn't ingested any data yet (fresh deployment), our KPIs would show
+     * "0" because queryResult[0] returned undefined and we didn't check.
+     * This flag forces us to handle the empty-result case explicitly.
+     *
+     * Real-world scenario this catches: On first `docker compose up`, the
+     * dashboard loads before the generator produces any rows. Without this flag,
+     * the KPI cards would crash with "Cannot read property 'deliveryCount' of
+     * undefined". With it, we get a compile error until we add a null guard.
+     */
     "noUncheckedIndexedAccess": true,
+
+    /**
+     * noImplicitReturns: true
+     *
+     * Every code path in a function must return a value (if the function has a
+     * return type annotation).
+     *
+     * WHY: Our API route handlers all return `NextResponse.json(...)`. If a
+     * conditional branch forgets to return, the handler sends nothing back, the
+     * fetch() in the client component hangs forever, and the dashboard spinner
+     * spins indefinitely. This flag catches those missing returns at compile time.
+     */
     "noImplicitReturns": true,
+
+    /**
+     * noFallthroughCasesInSwitch: true
+     *
+     * Every case in a switch statement must either `break`, `return`, or `throw`.
+     *
+     * WHY: The dashboard doesn't use switch statements heavily today, but the
+     * data generator's status state machine logic maps naturally to switch/case.
+     * A fallthrough bug in a status transition would corrupt the entire pipeline.
+     * Enabling this proactively prevents that class of bug.
+     */
     "noFallthroughCasesInSwitch": true,
+
+    /**
+     * noUnusedLocals: true
+     *
+     * Error on declared but unused local variables.
+     *
+     * WHY: In a rapid PoC iteration, we often try different query approaches,
+     * destructure more fields than we end up using, or leave behind debug
+     * variables. Unused locals rot — future readers will wonder if they're needed.
+     * This flag keeps the codebase honest.
+     */
     "noUnusedLocals": true,
+
+    /**
+     * noUnusedParameters: true
+     *
+     * Error on declared but unused function parameters.
+     *
+     * WHY: API routes have consistent `(request: NextRequest)` signatures.
+     * If a route doesn't use the request object, it either (a) doesn't need the
+     * parameter — use `_request` to signal intent, or (b) SHOULD be using it
+     * (e.g., to read query params or headers). This flag surfaces that decision.
+     */
     "noUnusedParameters": true,
+
+    /**
+     * exactOptionalPropertyTypes: true
+     *
+     * For interface/type definitions, `property?: string` means the property
+     * CAN be absent, but if present it MUST be a string — NOT undefined.
+     *
+     * Without this flag, `{ property: undefined }` is accepted for
+     * `interface { property?: string }`. With it, only `{}` or `{ property: "x" }`
+     * are accepted.
+     *
+     * WHY for our ClickHouse types:
+     *
+     *   interface QueryOptions {
+     *     params?: Record<string, string | number | boolean>;
+     *   }
+     *
+     *   // WITHOUT exactOptionalPropertyTypes — both compile:
+     *   query("SELECT 1", { params: undefined });    // silently accepted, confusing
+     *   query("SELECT 1");                             // correct
+     *
+     *   // WITH exactOptionalPropertyTypes — catches the mistake:
+     *   query("SELECT 1", { params: undefined });    // COMPILE ERROR
+     *   query("SELECT 1");                             // correct
+     *
+     * This prevents a pattern where undefined optional properties sneak in from
+     * destructured defaults or optional chaining that resolves to undefined.
+     */
     "exactOptionalPropertyTypes": true,
+
+    /**
+     * forceConsistentCasingInFileNames: true
+     *
+     * Import paths must match the actual file casing on disk.
+     *
+     * WHY: macOS and Windows have case-insensitive filesystems; Linux does not.
+     * The Docker image runs on Linux (node:20-alpine). If someone on macOS writes
+     * `import { Card } from '@/Components/Card'` and the file is actually
+     * `src/components/Card.tsx`, it works locally but FAILS in Docker.
+     * This flag catches it at build time, before the CI pipeline deploys.
+     */
     "forceConsistentCasingInFileNames": true,
+
+    /**
+     * noEmit: true
+     *
+     * TypeScript only type-checks — it NEVER produces .js output files.
+     *
+     * WHY: Next.js has its own build pipeline (SWC for compilation, webpack or
+     * Turbopack for bundling). If tsc also emitted .js files, they would conflict
+     * with Next.js's own output. noEmit tells TypeScript: "You are a type checker
+     * only. Next.js handles the actual transpilation."
+     *
+     * This is standard for Next.js projects. The `next build` command runs tsc
+     * as part of its build pipeline for type checking.
+     */
     "noEmit": true,
+
+    /**
+     * esModuleInterop: true
+     *
+     * Enables default imports from CommonJS modules.
+     *
+     * WHY: Libraries like `d3-shape` (a Recharts dependency) are published as
+     * CommonJS. Without esModuleInterop, `import React from 'react'` would fail
+     * because React's CJS export doesn't have a `.default` property in strict ESM.
+     * This flag auto-generates a `__importDefault` helper that makes CJS modules
+     * behave like ESM default exports.
+     */
     "esModuleInterop": true,
+
+    /**
+     * module: "esnext"
+     *
+     * Preserves ES module syntax (import/export) in the intermediate output.
+     *
+     * WHY: Next.js's bundler (webpack/Turbopack) understands ESM natively and
+     * uses it for tree-shaking analysis. If we emitted CommonJS (module: "commonjs"),
+     * the bundler would lose the ability to eliminate unused exports — increasing
+     * the client-side JavaScript bundle size.
+     */
     "module": "esnext",
+
+    /**
+     * moduleResolution: "bundler"
+     *
+     * Uses the bundler-style module resolution algorithm (Node.js + ESM extensions).
+     *
+     * WHY: "node" resolution doesn't understand package.json "exports" field or
+     * extensionless imports. "bundler" mode does. This matters for Next.js, which
+     * uses `next/image`, `next/font`, etc. — these are resolved via the "exports"
+     * field in Next.js's package.json. Without "bundler" resolution, TypeScript
+     * would report "Cannot find module 'next/font/google'".
+     */
     "moduleResolution": "bundler",
+
+    /**
+     * resolveJsonModule: true
+     *
+     * Allows importing .json files with type inference.
+     *
+     * WHY: The dashboard might import package.json for version display, or a
+     * locale JSON for city name lookups. Without this, `import pkg from './package.json'`
+     * fails with "Cannot find module". With it, `pkg.version` is typed as `string`.
+     */
     "resolveJsonModule": true,
+
+    /**
+     * isolatedModules: true
+     *
+     * Treats each file as an isolated module (no cross-file type resolution).
+     *
+     * WHY: Next.js uses SWC (a Rust-based compiler) for transpilation, which
+     * processes files individually. If our code uses features that require
+     * whole-program analysis (like const enums or namespace merging), SWC would
+     * silently produce wrong output. isolatedModules makes TypeScript reject
+     * those patterns, ensuring tsc-type-checked code is also SWC-safe.
+     */
     "isolatedModules": true,
+
+    /**
+     * jsx: "preserve"
+     *
+     * Leaves JSX syntax unchanged in the intermediate output.
+     *
+     * WHY: Next.js's SWC compiler handles the JSX → `React.createElement` or
+     * `jsx()` transform. If TypeScript also transformed JSX, they'd conflict.
+     * "preserve" tells TypeScript: "Don't touch JSX — Next.js will handle it."
+     * This also enables the automatic JSX runtime (React 17+), eliminating the
+     * need to `import React from 'react'` in every file.
+     */
     "jsx": "preserve",
+
+    /**
+     * incremental: true
+     *
+     * Caches type-checking results in a .tsbuildinfo file for faster rebuilds.
+     *
+     * WHY: On the first build, type-checking takes ~10 seconds. On subsequent
+     * builds where only a few files changed, incremental rebuilds take ~1 second.
+     * This matters during PoC iteration when we're rapidly tweaking query logic.
+     * The .tsbuildinfo file is gitignored (generated artifact).
+     */
     "incremental": true,
+
+    /**
+     * plugins: [{ name: "next" }]
+     *
+     * Enables the Next.js TypeScript plugin, which adds editor features:
+     *   - Autocomplete for next/link, next/image props
+     *   - Warning when using server-only APIs in client components
+     *   - Type-safe route parameters for useParams(), useSearchParams()
+     *
+     * This plugin requires the VS Code TypeScript server to use the workspace
+     * version of TypeScript (not VS Code's built-in one).
+     */
     "plugins": [
       {
         "name": "next"
       }
     ],
+
+    /**
+     * paths: { "@/*": ["./src/*"] }
+     *
+     * Maps the @/ import alias to ./src/.
+     *
+     * WHY: Without this, imports would look like:
+     *   import { clickhouse } from '../../../lib/clickhouse';
+     *
+     * With it:
+     *   import { clickhouse } from '@/lib/clickhouse';
+     *
+     * This avoids fragile relative paths that break when components move between
+     * directories. The @/ convention is standard across Next.js projects.
+     * Next.js config (next.config.js) doesn't need to duplicate this — the
+     * tsconfig paths are picked up automatically by the bundler.
+     */
     "paths": {
       "@/*": ["./src/*"]
     }
   },
-  "include": ["next-env.d.ts", "**/*.ts", "**/*.tsx", ".next/types/**/*.ts"],
+  "include": [
+    "next-env.d.ts",
+    "**/*.ts",
+    "**/*.tsx",
+    ".next/types/**/*.ts"
+  ],
   "exclude": ["node_modules"]
 }

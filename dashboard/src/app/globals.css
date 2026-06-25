@@ -1,3 +1,46 @@
+/* ==========================================================================
+ * Logistics CDC Dashboard — Global Styles
+ *
+ * This is a custom CSS design system (NOT Tailwind) built for a dark-themed
+ * real-time data dashboard. Every class, color, and animation was chosen to
+ * serve the specific needs of a monitoring dashboard displaying live CDC
+ * pipeline metrics, Recharts visualizations, and KPI cards.
+ *
+ * DESIGN PRINCIPLES:
+ *   1. Dark theme: Reduces eye strain during prolonged monitoring sessions.
+ *      Dark backgrounds also make bright Recharts chart colors (green, blue,
+ *      orange) pop with higher contrast.
+ *   2. Zero layout shift: Font-display swap + box-sizing border-box + CSS Grid
+ *      ensure the dashboard skeleton appears and STAYS in position, even while
+ *      data loads and fonts swap.
+ *   3. No CSS framework: Tailwind would add ~250KB of CSS for classes we don't
+ *      need. This dashboard has ~10 unique CSS classes — hand-written CSS is
+ *      smaller, faster, and fully self-documented.
+ * ========================================================================== */
+
+/* --------------------------------------------------------------------------
+ * CSS Reset — Universal Box-Sizing + Margin/Padding Reset
+ * --------------------------------------------------------------------------
+ *
+ * box-sizing: border-box on EVERYTHING (*, *::before, *::after) means
+ * padding and border are INCLUDED in an element's declared width/height.
+ *
+ * WHY this matters for a dashboard:
+ *
+ *   Without border-box, a <div style="width: 200px; padding: 16px"> is
+ *   actually 232px wide (200 + 16 + 16). This breaks:
+ *     - KPI grid columns (200px minmax + 16px padding = card too wide)
+ *     - Chart containers (Recharts SVG expects exact dimensions)
+ *     - Responsive breakpoints (elements overflow at smaller widths)
+ *
+ *   With border-box, width: 200px means the entire element (content+padding+border)
+ *   is 200px. Padding shrinks the content area but NOT the element.
+ *   This is the modern standard (adopted from IE6's box model).
+ *
+ * margin: 0; padding: 0 — removes browser default spacing so we control
+ * ALL spacing explicitly. Browsers add 8px margin to <body> by default;
+ * without this reset, the dark background would have a white 8px border.
+ */
 *,
 *::before,
 *::after {
@@ -6,16 +49,100 @@
   padding: 0;
 }
 
+/* --------------------------------------------------------------------------
+ * Root Elements — Dark Theme Foundation
+ * --------------------------------------------------------------------------
+ *
+ * Everything below establishes the dark theme color palette. The color values
+ * are based on GitHub's dark mode palette (Primer design system) — a widely
+ * tested, accessible dark theme that's been battle-hardened by millions of devs.
+ *
+ * Color palette:
+ *   #0f1117 — Deep navy-black background (not pure #000 — pure black causes
+ *             halation artifacts on OLED screens and feels "too dark")
+ *   #e1e4e8 — Light gray primary text (#fff would be too bright, causing glare)
+ *   #161b22 — Card background (slightly lighter than page bg for visual layering)
+ *   #21262d — Card border (subtle separator — invisible until you look for it)
+ *   #8b949e — Secondary/muted text for labels (meets WCAG AA at 14px)
+ *   #f0f6fc — Primary bright text for values (meets WCAG AAA at 28px bold)
+ *
+ * WHY GitHub's palette?
+ *   - Proven accessibility: WCAG AA/AAA tested
+ *   - Familiar to developers (this is a dev tools PoC — the audience is devs)
+ *   - Works well with Recharts default colors (blue, green, orange, purple)
+ *   - Subtle borders (#21262d) provide structure without heavy visual weight
+ */
 html,
 body {
+  /* Font stack with system font fallbacks:
+   *   Inter — The primary font loaded by next/font in layout.tsx
+   *   -apple-system — San Francisco on macOS/iOS
+   *   BlinkMacSystemFont — San Francisco on Chrome macOS
+   *   'Segoe UI' — Windows system font
+   *   Roboto — Android system font
+   *   Oxygen — KDE Linux
+   *   Ubuntu — Ubuntu Linux
+   *   Cantarell — GNOME Linux
+   *   sans-serif — Ultimate fallback
+   *
+   * The system font fallbacks ensure text renders instantly on all platforms
+   * while Inter loads. Once loaded, Inter replaces the system font via
+   * font-display: swap (configured by next/font). */
   font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto,
     Oxygen, Ubuntu, Cantarell, sans-serif;
+
+  /* Page background — the darkest color in the palette.
+   * Slightly blue-tinted (#0f1117 vs pure #000000) to reduce eye strain
+   * and prevent OLED black crush (loss of shadow detail in true black areas). */
   background-color: #0f1117;
+
+  /* Primary text color — light gray, NOT pure white.
+   * Pure white (#ffffff) on dark backgrounds causes excessive contrast
+   * (>21:1) which triggers the eye's glare reflex. #e1e4e8 reduces this
+   * to ~15:1 — still excellent readability without eye fatigue. */
   color: #e1e4e8;
+
+  /* Font smoothing for crisp text rendering:
+   *   -webkit-font-smoothing: antialiased — Disables subpixel rendering on
+   *     macOS. Subpixel rendering assumes light text on light background
+   *     (it uses RGB subpixels). On dark backgrounds, subpixel rendering
+   *     creates colored fringes (chromatic aberration) around text edges.
+   *     Antialiased uses grayscale instead — correct for dark themes.
+   *
+   *   -moz-osx-font-smoothing: grayscale — Same concept for Firefox on macOS.
+   *     Prevents the colored fringe effect on dark backgrounds. */
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
 
+/* --------------------------------------------------------------------------
+ * .card — Reusable Dashboard Card Component
+ * --------------------------------------------------------------------------
+ *
+ * The card is the fundamental building block of the dashboard. Every KPI,
+ * every chart panel, every data table uses this class as its container.
+ *
+ * Visual hierarchy:
+ *   Page background (#0f1117) → Card background (#161b22) → Content
+ *   The card is slightly lighter than the page — this creates a "raised"
+ *   effect without box-shadow (which would cost GPU compositing).
+ *
+ * border: 1px solid #21262d
+ *   A 1px border that's only barely lighter than the card background.
+ *   At normal viewing distance, it's nearly invisible — but it prevents
+ *   the card edges from blending into the page background. Without it,
+ *   cards with similar content would lose their visual boundaries.
+ *   This is a common "barely-there border" pattern from Stripe, Vercel, etc.
+ *
+ * border-radius: 8px
+ *   Slightly rounded corners soften the visual edges. 8px is the sweet spot:
+ *   smaller (4px) looks sharp/unfinished, larger (16px) wastes space in a
+ *   data-dense dashboard. 8px is the GitHub/Vercel standard.
+ *
+ * padding: 16px
+ *   Consistent 16px internal spacing. This matches the card gap (see .kpi-grid)
+ *   and creates a uniform rhythm: 16px margin → 16px padding → content.
+ */
 .card {
   background-color: #161b22;
   border: 1px solid #21262d;
@@ -23,6 +150,41 @@ body {
   padding: 16px;
 }
 
+/* --------------------------------------------------------------------------
+ * .card-title — Dashboard Card Label
+ * --------------------------------------------------------------------------
+ *
+ * The muted label above KPI values and chart panels. Examples:
+ *   "TOTAL PACKAGES", "IN TRANSIT", "AVG DELIVERY TIME"
+ *
+ * font-size: 14px
+ *   Labels should be smaller than values (28px) but larger than body text.
+ *   14px is the standard UI label size (GitHub, Stripe, Linear all use it).
+ *
+ * font-weight: 500 (medium)
+ *   Slightly bolder than normal (400) to ensure labels are readable at small
+ *   sizes. Not bold (700) — bold labels compete with the actual value.
+ *
+ * color: #8b949e (muted gray)
+ *   Labels are secondary information — they should not compete with the KPI
+ *   value. Muted gray pushes them to the visual background while remaining
+ *   readable. This color meets WCAG AA at 14px.
+ *
+ * text-transform: uppercase
+ *   Standard dashboard convention. Uppercase labels ("TOTAL PACKAGES") create
+ *   a clear visual separation from sentence-case values ("1,234").
+ *   Also helps with alignment — uppercase letters have uniform height, so
+ *   multiple card-title elements align perfectly regardless of content.
+ *
+ * letter-spacing: 0.5px
+ *   Uppercase text benefits from slightly increased letter spacing.
+ *   Without it, "AVERAGE" can look cramped. 0.5px is subtle — just enough
+ *   to prevent character collision at 14px.
+ *
+ * margin-bottom: 8px
+ *   Space between the label and the value below it. 8px creates a tight
+ *   grouping — close enough to associate label+value, far enough to breathe.
+ */
 .card-title {
   font-size: 14px;
   font-weight: 500;
@@ -32,18 +194,146 @@ body {
   letter-spacing: 0.5px;
 }
 
+/* --------------------------------------------------------------------------
+ * .card-value — KPI Numeric Display
+ * --------------------------------------------------------------------------
+ *
+ * The large number inside a KPI card. Example:
+ *   "1,234" in a card titled "TOTAL PACKAGES"
+ *
+ * font-size: 28px
+ *   Large enough to be the dominant visual element. 28px is roughly 2x the
+ *   label size (14px), creating a clear "label → value" hierarchy.
+ *   Not larger (36px+) because KPIs need to fit in 200px-wide cards without
+ *   line-wrapping.
+ *
+ * font-weight: 700 (bold)
+ *   Bold numbers are more scannable. The human eye parses bold numbers faster
+ *   than regular-weight numbers when scanning a grid of KPIs.
+ *
+ * color: #f0f6fc (bright white-blue)
+ *   The brightest color in the palette — reserved for the most important
+ *   information. KPI values are the primary content; they deserve maximum
+ *   contrast against the dark background.
+ *
+ *   This creates a three-level visual hierarchy:
+ *     1. Values (#f0f6fc, 28px bold) — "Pay attention to this"
+ *     2. Labels (#8b949e, 14px medium) — "This is what you're looking at"
+ *     3. Background (#0f1117) — "This is the canvas"
+ */
 .card-value {
   font-size: 28px;
   font-weight: 700;
   color: #f0f6fc;
 }
 
+/* --------------------------------------------------------------------------
+ * .kpi-grid — Responsive KPI Card Layout
+ * --------------------------------------------------------------------------
+ *
+ * A CSS Grid that arranges KPI cards in a responsive row. Automatically
+ * adjusts the number of columns based on available width.
+ *
+ * grid-template-columns: repeat(auto-fit, minmax(200px, 1fr))
+ *
+ *   This is the magic one-liner for responsive grids. Here's how it works:
+ *
+ *   auto-fit:
+ *     Creates as many columns as fit in the container. If the container is
+ *     1200px wide and each column needs at least 200px, auto-fit creates
+ *     6 columns (1200 / 200 = 6). At 800px, it creates 4 columns.
+ *     At 400px, it creates 2 columns.
+ *
+ *     Unlike auto-fill, auto-fit COLLAPSES empty tracks. If we have 4 KPI
+ *     cards in a container that fits 6, auto-fit makes the 4 cards expand
+ *     to fill the space. auto-fill would leave 2 empty column tracks.
+ *
+ *   minmax(200px, 1fr):
+ *     Each column is at least 200px (preventing cards from becoming unreadably
+ *     narrow) and at most 1fr (equal share of remaining space).
+ *     200px is the minimum because:
+ *       - KPI values at 28px bold need ~150px to display 6+ digit numbers
+ *       - 16px padding on each side = 32px
+ *       - border + breathing room = remaining space
+ *       - Below 200px, large numbers like "1,234,567" would wrap or truncate
+ *
+ *   At the top-level page container (~1200px), this creates a single row of
+ *   4-5 KPI cards. On smaller screens, it wraps into 2-3 rows automatically.
+ *
+ * gap: 16px
+ *   Consistent spacing between cards — matches card padding (16px) for a
+ *   uniform visual rhythm.
+ *
+ * WHY CSS Grid (not flexbox)?
+ *   - Equal-width columns: Grid's 1fr unit guarantees all cards are the same
+ *     width. Flexbox with flex: 1 can produce uneven widths when content varies.
+ *   - No wrapper divs: Grid items align themselves. No need for a flex wrapper
+ *     with justify-content and media queries for each breakpoint.
+ *   - Gap property: Grid's gap property applies between items without affecting
+ *     the outer edges. Flexbox gap support is newer and has quirks in Safari.
+ */
 .kpi-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
   gap: 16px;
 }
 
+/* --------------------------------------------------------------------------
+ * @keyframes shimmer — Skeleton Loader Animation
+ * --------------------------------------------------------------------------
+ *
+ * A left-to-right shine effect used for loading skeleton placeholders.
+ * When a dashboard component is waiting for ClickHouse query results,
+ * the skeleton shows a shimmer animation to indicate loading activity.
+ *
+ * HOW IT WORKS:
+ *
+ *   1. The element has a linear-gradient background:
+ *        background: linear-gradient(
+ *          90deg,
+ *          #161b22 25%,    ← card background color (dark)
+ *          #21262d 50%,    ← border color (slightly lighter — the "shine")
+ *          #161b22 75%     ← back to card background
+ *        );
+ *        background-size: 200% 100%;  ← double-width so it can slide
+ *
+ *   2. The @keyframes animation moves the background-position from
+ *      -200% (far left, off-screen) to 200% (far right, off-screen).
+ *      This creates a "sweeping shine" effect as the lighter stripe
+ *      travels across the dark element.
+ *
+ *   3. animation: shimmer 1.5s ease-in-out infinite;
+ *      - 1.5s duration: Fast enough to feel responsive, slow enough to see
+ *      - ease-in-out: Smooth acceleration/deceleration at the edges
+ *      - infinite: Loops until the data loads and the skeleton is replaced
+ *
+ * WHY a shimmer instead of a spinner?
+ *
+ *   - Layout stability: A spinner in place of a chart would cause layout shift
+ *     when the chart loads. The skeleton maintains the EXACT final dimensions,
+ *     so Recharts SVGs snap into place with zero layout shift.
+ *
+ *   - Perceived performance: A moving shimmer feels faster than a static
+ *     "Loading..." text or a spinning circle. Research shows that animated
+ *     skeletons reduce perceived wait time by ~10% (Nielsen Norman Group).
+ *
+ *   - Professional appearance: Facebook, LinkedIn, YouTube all use skeleton
+ *     shimmers. Users recognize the pattern and implicitly trust it.
+ *
+ *   - No dependency: Pure CSS — no JavaScript timer, no animation library.
+ *     The browser's compositor runs the animation on the GPU thread,
+ *     so it doesn't block the main JavaScript thread.
+ *
+ * DIRECTION (-200% to 200%):
+ *   The shine travels left-to-right, matching natural reading direction
+ *   for LTR languages. This subconsciously suggests progress.
+ *
+ * COLOR (#21262d as the shine):
+ *   The shine is the border color — just barely lighter than the card
+ *   background. It should be SUBTLE. Bright shimmers (white, silver) are
+ *   distracting and look like loading indicators. Dark shimmers feel like
+ *   the UI is alive and self-aware.
+ */
 @keyframes shimmer {
   0% {
     background-position: -200% 0;

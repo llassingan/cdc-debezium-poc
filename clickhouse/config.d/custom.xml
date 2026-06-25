@@ -1,4 +1,86 @@
 <clickhouse>
+    <!-- =========================================================================
+         MEMORY LIMIT — max_server_memory_usage_to_ram_ratio = 0.5
+         =========================================================================
+
+         WHY cap ClickHouse at 50% of container RAM:
+
+         In a CDC pipeline, ClickHouse is both a consumer (Kafka → ReplacingMergeTree
+         via Materialized Views) and a query engine (dashboard queries). These phases
+         compete for memory. By capping at 50%, we reserve the other half for:
+
+         1. OS PAGE CACHE — ClickHouse relies heavily on the OS buffer cache for
+            reading MergeTree data parts. When a dashboard query scans a partition,
+            the relevant .bin files are mmap'd. Without page cache headroom,
+            queries would hit disk on every read — destroying OLAP performance.
+
+         2. KAFKA CONSUMER BUFFERS — The Kafka Engine buffers polled messages
+            before flushing blocks to the MV. If ClickHouse consumes all memory,
+            the Kafka consumer buffers get pushed to swap, causing backpressure
+            that cascades back to the Kafka broker (consumer lag grows).
+
+         3. BACKGROUND MERGES — ReplacingMergeTree periodically merges small data
+            parts into larger ones (the "merge" in MergeTree). Merges are
+            memory-intensive: they read multiple parts, sort/deduplicate rows by
+            _version, and write a new part. If merges can't allocate enough RAM,
+            they spill to disk, but severe memory pressure causes merge failures
+            and the parts accumulate — degrading query performance over time.
+
+         4. QUERY EXECUTION — Complex analytical queries (windowFunnel, window
+            functions, uniqCombined) allocate temporary hash tables and sort
+            buffers. In a Docker Compose environment with 8GB total, a single
+            unconstrained query could OOM-kill the ClickHouse container.
+
+         WHY 0.5 specifically (not 0.3 or 0.8):
+            Docker Compose allocates ~2GB to each service. 50% = 1GB for
+            ClickHouse, leaving 1GB for page cache + other processes. This
+            is the minimum for reasonable dashboard query performance in a
+            development/PoC environment. Production would use 0.8–0.9 since
+            the host OS has separate memory for page cache.
+
+    -->
     <max_server_memory_usage_to_ram_ratio>0.5</max_server_memory_usage_to_ram_ratio>
+
+    <!-- =========================================================================
+         CONCURRENT QUERIES — max_concurrent_queries = 100
+         =========================================================================
+
+         WHY limit concurrent queries to 100:
+
+         In a CDC-instrumented ClickHouse instance, "queries" include more than
+         just dashboard SQL. Every Materialized View (packages_mv, tracking_events_mv)
+         counts as a continuously-running SELECT query — it reads from the Kafka
+         queue table and INSERTs into the MergeTree target. Each MV consumes one
+         query slot indefinitely.
+
+         Additional query consumers:
+         1. KAFKA ENGINE CONSUMERS — each kafka_num_consumers thread runs a
+            background query that polls the broker and inserts into the queue
+            table. With 2 consumers × 2 tables = 4 background queries.
+         2. DASHBOARD COMPONENTS — 7 dashboard panels, each auto-refreshing
+            every 5 seconds when toggled ON. At peak, that's 7 concurrent
+            analytical queries.
+         3. BACKGROUND MERGES — ReplacingMergeTree merges are submitted as
+            internal queries that also count toward the limit.
+         4. SYSTEM QUERIES — mutation checks, TTL evaluations, and parts
+            cleanup all consume query slots.
+
+         WHY 100 (not 10 or 1000):
+            10 — too low: if the dashboard runs 7 concurrent queries, only 3
+                 slots remain for MVs and merges. The pipeline stalls.
+            1000 — too high: each query allocates memory for execution state.
+                 With 1000 concurrent queries and no memory cap, OOM is
+                 guaranteed. 100 is the ClickHouse default and balances
+                 throughput against memory safety for medium-sized instances.
+
+         CDC-SPECIFIC CONCERN:
+            During Kafka topic backfill (when a connector re-registers after
+            downtime), the Kafka Engine flushes large blocks rapidly. Each
+            flush triggers the MV SELECT, and each SELECT is a query. If the
+            limit is too low, the MV queries queue up, backpressure propagates
+            to Kafka (consumer lag), and the pipeline enters a death spiral.
+            100 concurrent queries gives enough headroom for backfill bursts.
+
+    -->
     <max_concurrent_queries>100</max_concurrent_queries>
 </clickhouse>

@@ -1,1 +1,38 @@
+# =============================================================================
+# CDC PoC Data Generator  —  Python dependencies
+# =============================================================================
+#
+# This is intentionally a single-dependency file.  The data generator's
+# only external requirement is a PostgreSQL driver.  Everything else
+# (random, logging, os, time, enum) is in the Python 3.12 standard library.
+#
+# WHY psycopg2-binary instead of psycopg2:
+#   - psycopg2-binary ships as a pre-compiled wheel (manylinux2014) that
+#     installs in ~2 seconds without a C compiler or libpq-dev headers.
+#   - psycopg2 (the non-binary package) requires compiling from source,
+#     which needs gcc, python3-dev, and libpq-dev — adding ~200 MB to the
+#     Docker image and ~30 seconds to the build.
+#   - For a PoC running on a single container with one connection, the
+#     slight performance difference between the binary wheel and a locally
+#     compiled libpq is irrelevant.
+#
+# WHY not psycopg (the newer psycopg3):
+#   - The Debezium tutorial ecosystem (docs, blog posts, example repos)
+#     overwhelmingly uses psycopg2.  Using psycopg2 reduces friction for
+#     anyone replicating or extending this PoC.
+#   - psycopg2-binary is well-tested against PostgreSQL 16, which is the
+#     version used in this stack.
+#
+# WHY not sqlalchemy, not alembic, not any ORM:
+#   As explained in main.py's module docstring, this generator has two
+#   tables and four query patterns.  An ORM adds complexity without benefit.
+#   The PostgreSQL schema is managed by postgres/init/01_schema.sql (DDL)
+#   — there's no migration to run, so alembic is unnecessary.
+#
+# WHY not pinned to a specific version (e.g. psycopg2-binary==2.9.9):
+#   In a PoC, the latest compatible version is fine.  If this were a
+#   production deployment, pinning would be essential for reproducibility.
+#   For educational purposes, leaving it unpinned means the image always
+#   gets the latest security patches on rebuild.
+
 psycopg2-binary

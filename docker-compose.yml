@@ -1,120 +1,328 @@
+# =============================================================================
+# CDC PoC Infrastructure — Docker Compose
+# =============================================================================
+# This file defines the full CDC (Change Data Capture) pipeline for a logistics
+# tracking demo. The data flow is:
+#
+#   Python Generator → PostgreSQL (OLTP) → Debezium → Kafka → ClickHouse → Dashboard
+#
+# Key CDC concepts demonstrated here:
+#   - Logical replication decoding (PostgreSQL wal_level=logical + pgoutput)
+#   - KRaft-based Kafka (no ZooKeeper — simpler for PoC/demos)
+#   - Kafka Connect with Debezium source connector (reads WAL → produces Kafka messages)
+#   - Single Message Transform (SMT) unwrapping (flattens Debezium envelope)
+#   - ClickHouse Kafka Engine for direct topic consumption into OLAP
+#   - ReplacingMergeTree for idempotent upserts (CDC delivers at-least-once)
+#
+# Why Docker Compose? All 6 services share a default network via Docker DNS,
+# allowing inter-service communication by container name (e.g., "kafka:9092").
+# No Kubernetes needed — this is a self-contained dev/demo environment.
+# =============================================================================
+
 version: "3.8"
 services:
+
+  # ===========================================================================
+  # POSTGRESQL — OLTP Source of Truth
+  # ===========================================================================
+  # PostgreSQL stores the live logistics data (packages + tracking events).
+  # It acts as the OLTP source that Debezium tails via logical replication.
+  # Every INSERT/UPDATE/DELETE is captured from the WAL and streamed to Kafka.
+  # ===========================================================================
   postgres:
-    image: postgres:16-alpine
-    container_name: postgres
+    image: postgres:16-alpine                  # Alpine variant is ~150MB smaller — ideal for demos
+    container_name: postgres                   # Fixed name so other services resolve "postgres" via Docker DNS
     environment:
-      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_DB: ${POSTGRES_DB}              # Database auto-created on first start
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
     command:
       - postgres
       - -c
+      # WHY: Logical decoding is the core CDC mechanism. Without wal_level=logical,
+      # PostgreSQL only writes physical WAL (block-level changes). Logical decoding
+      # reconstructs row-level INSERT/UPDATE/DELETE operations, which Debezium reads
+      # via the pgoutput plugin. Alternatives: wal2json, decoderbufs (plugins),
+      # or test_decoding (built-in but lossy). pgoutput is the modern built-in choice
+      # since PG 10 — no extensions needed.
       - wal_level=logical
       - -c
+      # WHY: wal_senders are worker processes that stream WAL to replicas (or Debezium).
+      # We only have 1 replication slot, so 1 sender is sufficient. Each sender
+      # consumes ~10MB RAM. For a PoC, minimising resource usage matters.
       - max_wal_senders=1
       - -c
+      # WHY: A replication slot keeps WAL segments on disk until the consumer confirms
+      # they've been processed. Without slots, PG could remove WAL data that Debezium
+      # hasn't read yet, causing the connector to fail. 1 slot = 1 Debezium connector.
+      # WARNING: If the consumer disconnects and the slot isn't consumed, WAL accumulates
+      # and can fill the disk. In production you'd monitor pg_stat_replication.
       - max_replication_slots=1
     ports:
-      - "9001:5432"
+      - "9001:5432"                            # Mapped to 9000+ range to avoid conflicts on shared hosts
     volumes:
-      - pg_data:/var/lib/postgresql/data
+      - pg_data:/var/lib/postgresql/data       # Persist data across container restarts
+      # Mount init scripts into the auto-run directory. PostgreSQL runs *.sql files
+      # in alphabetical order on first start, creating the debezium replication user
+      # and our logistics tables. This is how we bootstrap the CDC source schema.
       - ./postgres/init:/docker-entrypoint-initdb.d
     healthcheck:
+      # pg_isready is a lightweight check — it verifies the server accepts connections
+      # but does NOT perform a full query. Fast enough for a 5s interval.
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
       interval: 5s
+      # 10 retries × 5s = up to 50s wait. Kafka Connect depends on this healthcheck,
+      # so we need enough retries to survive slow Docker startup on underpowered machines.
       retries: 10
 
+  # ===========================================================================
+  # APACHE KAFKA — Message Broker / Event Buffer
+  # ===========================================================================
+  # Kafka sits between Debezium (producer) and ClickHouse (consumer), acting as
+  # a durable, partitioned commit log. This decouples the CDC source from the
+  # sink: if ClickHouse is down, Kafka buffers messages. Debezium writes to
+  # Kafka topics, and ClickHouse's Kafka Engine reads from them independently.
+  #
+  # Key design choice: KRaft mode (KIP-500) instead of ZooKeeper.
+  # ZooKeeper was the traditional metadata manager for Kafka — it tracked
+  # brokers, topics, partitions, and leader elections. KRaft replaces ZK with
+  # an internal Raft consensus protocol, eliminating an entire external service.
+  # This is simpler, faster to start, and requires fewer resources — ideal
+  # for a PoC. Production Kafka (pre-4.0) still often uses ZooKeeper, but
+  # KRaft is the direction Kafka is moving.
+  # ===========================================================================
   kafka:
     image: apache/kafka:4.0.0
-    container_name: kafka
+    container_name: kafka                    # Resolvable as "kafka:9092" by other containers via Docker DNS
     ports:
-      - "9002:9092"
+      - "9002:9092"                          # External access for Kafka CLI tools (e.g., kafka-topics.sh)
     environment:
+      # KRaft assigns a unique numeric ID to each broker/controller node.
+      # Single-node cluster → ID 1 is the only node.
       KAFKA_NODE_ID: 1
+
+      # Combined role: this single process acts as both broker (serving client
+      # requests) and controller (managing metadata, leader election via Raft).
+      # In a multi-node KRaft cluster, you'd have dedicated controllers.
       KAFKA_PROCESS_ROLES: broker,controller
+
+      # Listeners define on which interfaces/ports Kafka accepts connections.
+      # - PLAINTEXT:9092  → client traffic (Debezium, ClickHouse connect here)
+      # - CONTROLLER:9093 → inter-node controller communication (Raft consensus)
       KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+
+      # WHY: Advertised listeners are what the broker tells clients to connect to.
+      # In Docker, a broker might bind to 0.0.0.0:9092 internally, but clients
+      # must reach it via Docker DNS name "kafka". If you set this to localhost,
+      # external containers would try to connect to localhost inside their own
+      # container — which would fail. "kafka:9092" resolves correctly across
+      # the Docker network. This is THE single most common Docker Kafka gotcha.
       KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+
+      # Tells Kafka which listener is used for controller (Raft) traffic.
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+
+      # Security protocol map — both listeners use PLAINTEXT (no SSL/SASL).
+      # In a PoC, encryption/auth add complexity without educational value.
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+
+      # KRaft quorum voters: the set of nodes that participate in Raft consensus.
+      # Format: <node_id>@<host>:<port>. Single-node means this node IS the quorum.
+      # With 1 voter, no actual voting happens — the node is the sole leader.
+      # Production would have 3+ voters for fault tolerance.
       KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+
+      # Replication factor 1 for the __consumer_offsets internal topic.
+      # Since we have only 1 broker, RF=1 is correct. Production would use 3.
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+
+      # Allow Debezium to create topics on-the-fly. Each captured table gets
+      # its own topic (e.g., cdc.public.packages, cdc.public.tracking_events).
+      # Without this, you'd need to manually create topics before the connector
+      # starts. Useful for a PoC where table schemas are known and simple.
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
 
+  # ===========================================================================
+  # KAFKA CONNECT (Debezium) — CDC Engine
+  # ===========================================================================
+  # Kafka Connect is the framework that runs Debezium connectors as plugins.
+  # Think of it as a "connector runtime" — it manages the lifecycle of
+  # source/sink connectors, distributes work across workers, and provides a
+  # REST API for CRUD operations on connector configurations.
+  #
+  # Debezium's PostgreSQL connector runs INSIDE Kafka Connect. It:
+  #   1. Connects to PostgreSQL as a replication client
+  #   2. Creates a logical replication slot (named "debezium_slot")
+  #   3. Reads the WAL via the pgoutput plugin
+  #   4. Converts row-level changes into Kafka messages
+  #   5. Publishes to topics named {prefix}.{schema}.{table}
+  #
+  # The result: every INSERT/UPDATE/DELETE in PostgreSQL becomes a Kafka
+  # message, captured in near-real-time with zero application code changes.
+  # This is the "Change Data Capture" pattern.
+  # ===========================================================================
   kafka-connect:
-    image: quay.io/debezium/connect:3.5
+    image: quay.io/debezium/connect:3.5      # Official Debezium image with PG connector bundled
     container_name: kafka-connect
     ports:
-      - "9003:8083"
+      - "9003:8083"                          # REST API — used by setup.sh to register connectors
     depends_on:
       postgres:
-        condition: service_healthy
+        condition: service_healthy           # Must be accepting connections, not just started
       kafka:
-        condition: service_started
+        condition: service_started           # Kafka has no healthcheck defined, so service_started is best
     environment:
-      BOOTSTRAP_SERVERS: kafka:9092
-      GROUP_ID: 1
-      CONFIG_STORAGE_TOPIC: connect_configs
-      OFFSET_STORAGE_TOPIC: connect_offsets
-      STATUS_STORAGE_TOPIC: connect_statuses
+      BOOTSTRAP_SERVERS: kafka:9092          # Where Connect publishes consumed CDC events
+      GROUP_ID: 1                            # Consumer group ID for Connect workers (single-worker setup)
+      # These three topics store Connect's internal state in Kafka itself,
+      # making Connect stateless/portable. If Connect restarts, it reads its
+      # state from these topics and resumes where it left off.
+      CONFIG_STORAGE_TOPIC: connect_configs   # Connector configurations
+      OFFSET_STORAGE_TOPIC: connect_offsets   # Per-connector source offsets (WAL LSN positions)
+      STATUS_STORAGE_TOPIC: connect_statuses  # Connector/task status
+
+      # WHY JsonConverter + schemas disabled:
+      # JSON is human-readable — essential for educational debugging. You can
+      # inspect Kafka messages with kafka-console-consumer and read them directly.
+      # Production CDC pipelines often use Avro + Schema Registry for schema
+      # evolution and compact encoding, but that introduces significant complexity
+      # (running Schema Registry, managing Avro schemas). For a PoC focused on
+      # the CDC concept itself, JSON keeps things debuggable.
       KEY_CONVERTER: org.apache.kafka.connect.json.JsonConverter
       VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      # Schema embedded in JSON messages adds bloat. We disable schemas because:
+      # 1. The SMT (unwrap transform) already flattens the envelope structure
+      # 2. ClickHouse JSONEachRow format doesn't need JSON Schema metadata
+      # 3. Smaller messages → less Kafka storage and faster ClickHouse ingestion
       CONNECT_KEY_CONVERTER_SCHEMAS_ENABLE: "false"
       CONNECT_VALUE_CONVERTER_SCHEMAS_ENABLE: "false"
 
+
+  # ===========================================================================
+  # CLICKHOUSE — OLAP Analytics Engine
+  # ===========================================================================
+  # ClickHouse is the analytics destination. It consumes CDC data from Kafka
+  # via Kafka Engine tables, then materializes into ReplacingMergeTree tables
+  # through Materialized Views. This creates a real-time OLAP layer that can
+  # answer analytical queries (aggregations, funnels, time-series) that would
+  # be slow or impossible on the PostgreSQL OLTP source.
+  #
+  # The pipeline inside ClickHouse:
+  #   Kafka topic → Kafka Engine table (ephemeral read) → Materialized View
+  #   (transforms + upserts) → ReplacingMergeTree (durable, queryable)
+  #
+  # ClickHouse exposes two ports:
+  #   - 8123: Native HTTP interface (used by the Next.js dashboard for queries)
+  #   - 9000: Native TCP protocol (faster, used by clickhouse-client CLI)
+  # ===========================================================================
   clickhouse:
     image: clickhouse/clickhouse-server:24.8
     container_name: clickhouse
     ports:
-      - "9004:8123"
-      - "9005:9000"
+      - "9004:8123"                          # HTTP — dashboard queries via fetch
+      - "9005:9000"                          # Native — clickhouse-client and internal ops
     environment:
       CLICKHOUSE_DB: ${CLICKHOUSE_DB}
       CLICKHOUSE_USER: ${CLICKHOUSE_USER}
       CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}
+      # Default access management enables SQL-driven user/role management
+      # instead of XML-only config. Needed so the dashboard can authenticate.
       CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
     volumes:
-      - ch_data:/var/lib/clickhouse
+      - ch_data:/var/lib/clickhouse          # Persist data and metadata across restarts
+      # Custom server config — sets max_memory_usage_to_ram_ratio=0.5 to prevent
+      # ClickHouse from consuming all available RAM on the host. With 8GB total,
+      # this caps ClickHouse at ~4GB, leaving room for Kafka, PG, and the dashboard.
       - ./clickhouse/config.d:/etc/clickhouse-server/config.d
+      # Init scripts run on first start, creating: logistics database, Kafka
+      # Engine tables (pointing at cdc.public.* topics), ReplacingMergeTree
+      # target tables, and Materialized Views that bridge them.
       - ./clickhouse/init:/docker-entrypoint-initdb.d
     ulimits:
+      # WHY: ClickHouse's MergeTree engine opens many file descriptors — each
+      # data part, index, and mark file requires an fd. The default Docker limit
+      # (often 1024) is too low and causes "Too many open files" errors under
+      # load. 262144 matches ClickHouse's own recommendation for production.
+      # Even for a PoC, the Kafka Engine + MV pipeline creates enough parts
+      # to exceed default limits quickly.
       nofile: { soft: 262144, hard: 262144 }
     healthcheck:
+      # Lightweight check: runs SELECT 1 to confirm the server is accepting queries.
+      # The dashboard depends on this — it won't start until ClickHouse is healthy.
       test: ["CMD-SHELL", "clickhouse-client -u ${CLICKHOUSE_USER} --password ${CLICKHOUSE_PASSWORD} -q 'SELECT 1'"]
       interval: 5s
-      retries: 10
+      retries: 10                              # Up to 50s wait for ClickHouse cold start
 
+  # ===========================================================================
+  # DATA GENERATOR — Synthetic Logistics Simulator
+  # ===========================================================================
+  # Python app that continuously writes logistics data to PostgreSQL, creating
+  # the INSERT/UPDATE traffic that drives the entire CDC pipeline. Without it,
+  # there's no change data to capture — the pipe is empty.
+  #
+  # Behavior per cycle (configurable via env vars):
+  #   70% probability: INSERT a new package (created status)
+  #   30% probability: UPDATE an existing package → next status + INSERT tracking event
+  # The status flow: created → picked_up → in_transit → out_for_delivery → delivered
+  # ===========================================================================
   generator:
-    build: ./generator
+    build: ./generator                       # Custom Dockerfile (Python + psycopg2)
     container_name: generator
     depends_on:
       postgres:
-        condition: service_healthy
+        condition: service_healthy           # Can't write data without PG ready
     environment:
+      # Uses Docker DNS name "postgres" + internal port 5432 (NOT the mapped 9001)
+      # because the generator runs inside the Docker network alongside PG.
       POSTGRES_HOST: postgres
       POSTGRES_PORT: 5432
       POSTGRES_DB: ${POSTGRES_DB}
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      # CREATE_DATA_INTERVAL: How often (in seconds) the generator produces a batch.
+      # CREATE_DATA_AMOUNT: How many records per batch.
+      # Default: every 5s, 10 operations → 2 ops/sec. Keep modest for a PoC
+      # to avoid overwhelming a developer's laptop.
       CREATE_DATA_INTERVAL: ${CREATE_DATA_INTERVAL}
       CREATE_DATA_AMOUNT: ${CREATE_DATA_AMOUNT}
-    restart: unless-stopped
+    restart: unless-stopped                  # Keep generating data until explicitly stopped
 
+  # ===========================================================================
+  # NEXT.JS DASHBOARD — Real-Time Analytics UI
+  # ===========================================================================
+  # The data consumer — a Next.js 14 App Router app that queries ClickHouse
+  # via its HTTP interface and renders logistics analytics (KPIs, time series,
+  # funnel analysis, anomaly detection, cardinality estimates).
+  #
+  # Architecture: Server-side API routes proxy ClickHouse SQL queries, making
+  # them safe to call from browser-side components. No direct DB access from
+  # the browser — all queries go through Next.js API routes with parameter
+  # whitelisting, preventing SQL injection.
+  #
+  # Connects to ClickHouse via HTTP (8123), not native TCP (9000), because
+  # the HTTP client is simpler and doesn't require a binary protocol driver
+  # in Node.js. For a dashboard dashboard, HTTP throughput is more than enough.
+  # ===========================================================================
   dashboard:
-    build: ./dashboard
+    build: ./dashboard                       # Custom Dockerfile (Next.js standalone output)
     container_name: dashboard
     ports:
-      - "9000:3000"
+      - "9000:3000"                          # Next.js default port mapped to 9000 range
     depends_on:
       clickhouse:
-        condition: service_healthy
+        condition: service_healthy           # Dashboard needs ClickHouse to serve analytics
     environment:
-      CLICKHOUSE_HOST: http://clickhouse:8123
+      CLICKHOUSE_HOST: http://clickhouse:8123  # HTTP protocol for fetch()-based queries
       CLICKHOUSE_USER: ${CLICKHOUSE_USER}
       CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}
       CLICKHOUSE_DB: ${CLICKHOUSE_DB}
     restart: unless-stopped
 
+# Named volumes preserve data across docker compose down/up cycles.
+# Without these, stopping the stack would lose all PostgreSQL and ClickHouse data,
+# requiring re-initialization (replication slot setup, schema creation, MV creation).
+# In development, this speeds up iteration — you can restart services without
+# losing the state of your CDC pipeline.
 volumes:
   pg_data:
   ch_data:

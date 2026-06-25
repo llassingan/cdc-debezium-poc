@@ -1,12 +1,146 @@
 {
+  /**
+   * ESLint configuration for the Logistics CDC Dashboard.
+   *
+   * This config targets two audiences:
+   *   1. The Next.js build pipeline (next lint runs during `next build`)
+   *   2. The developer's editor (real-time linting via VS Code ESLint extension)
+   *
+   * The rules are stricter than Next.js defaults because this is a data dashboard:
+   * untyped API responses and implicit `any` types are the #1 source of silent
+   * dashboard bugs in PoC projects.
+   */
   "extends": [
+    /**
+     * next/core-web-vitals
+     *
+     * Next.js's recommended rule set. Extends:
+     *   - eslint-plugin-react-hooks (Rules of Hooks — no hooks inside conditionals)
+     *   - eslint-plugin-react (JSX accessibility, no unused prop-types)
+     *   - @next/next (no <img> — use next/image; no <a> — use next/link)
+     *
+     * The "core-web-vitals" preset specifically includes rules that affect
+     * Core Web Vitals scores:
+     *   - @next/next/no-sync-scripts: Synchronous <script> blocks render
+     *   - @next/next/google-font-display: Missing font-display causes CLS
+     *   - @next/next/inline-script-id: Inline scripts without IDs hurt performance
+     *
+     * WHY this preset: This is a real-time data dashboard where fast initial
+     * paint matters. Users expect KPIs to appear instantly, not after layout
+     * shifts. Core Web Vitals compliance ensures the dashboard feels fast,
+     * which is critical for operational monitoring tools.
+     */
     "next/core-web-vitals",
+
+    /**
+     * plugin:@typescript-eslint/recommended
+     *
+     * TypeScript-specific lint rules on top of ESLint's defaults.
+     *
+     * Enables critical rules like:
+     *   - no-unused-vars (with TypeScript-aware ignore patterns)
+     *   - no-explicit-any (warns, we override to error below)
+     *   - ban-ts-comment (no @ts-ignore without description)
+     *   - no-non-null-assertion (no `x!` — use proper null checks)
+     *
+     * WHY this preset: The static type system is useless if developers bypass it
+     * with `@ts-ignore` or `as any`. This preset catches those bypasses.
+     */
     "plugin:@typescript-eslint/recommended"
   ],
+
+  /**
+   * plugins: ["@typescript-eslint"]
+   *
+   * Registers the @typescript-eslint plugin so we can use its rules below.
+   * Without this, the rule overrides in the "rules" section would fail with
+   * "Definition for rule '@typescript-eslint/no-explicit-any' was not found."
+   */
   "plugins": ["@typescript-eslint"],
+
   "rules": {
+    /**
+     * @typescript-eslint/no-unused-vars: "error"
+     *
+     * WHY error (not warn):
+     *
+     * Unused variables in a dashboard context are particularly dangerous:
+     *
+     *   // BUG: formattedCount is computed but never used in the KPI card
+     *   const formattedCount = deliveries.toLocaleString();
+     *   return <KpiCard value={deliveries} />;  // raw number, no formatting
+     *
+     * The variable was computed with intent (locale formatting), but the JSX
+     * reference was accidentally omitted. A warning in the console is easy to
+     * ignore during rapid PoC iteration. An ERROR blocks the build and forces
+     * the developer to either use the variable or remove the dead computation.
+     *
+     * Note: tsconfig.json already has noUnusedLocals:true, but that catches
+     * only compile-time unused declarations. ESLint catches runtime patterns
+     * like unused destructured properties and imports used only in types.
+     */
     "@typescript-eslint/no-unused-vars": "error",
+
+    /**
+     * @typescript-eslint/no-explicit-any: "error"
+     *
+     * WHY error (not the default "warn" from the recommended preset):
+     *
+     * The most common dashboard bug pattern in PoC projects:
+     *
+     *   const response = await fetch("/api/kpi");
+     *   const data: any = await response.json();  // <-- typed as any
+     *   setPackages(data.totalPackages);           // data.totalPackages could be undefined
+     *
+     * `any` disables type-checking entirely. It compiles, but at runtime:
+     *   - `data.total_packages` (snake_case from ClickHouse) vs `data.totalPackages`
+     *     (camelCase in the component) → silently returns undefined → blank KPI
+     *   - A schema change (ClickHouse adds a nested object where there used to be
+     *     a scalar) → the component renders "[object Object]" instead of crashing
+     *
+     * In a dashboard, we WANT it to crash visibly with a clear error message
+     * rather than silently show wrong data. `any` masks the crash.
+     *
+     * Proper fix: Define interfaces for all API response shapes.
+     *   interface KpiResponse {
+     *     totalPackages: number;
+     *     inTransit: number;
+     *     delivered: number;
+     *   }
+     *   const data: KpiResponse = await response.json();
+     *
+     * Now TypeScript catches the snake_case/camelCase mismatch at compile time.
+     */
     "@typescript-eslint/no-explicit-any": "error",
+
+    /**
+     * @typescript-eslint/explicit-function-return-type: "warn"
+     *
+     * WHY warn (not error):
+     *
+     * Encourages explicit return types on exported functions:
+     *
+     *   // WITHOUT explicit return type:
+     *   export function fetchKpiData() {
+     *     return clickhouse.query<KpiRow>("SELECT ...");
+     *   }
+     *   // Return type is Promise<KpiRow[]>, but inferred — not documented.
+     *
+     *   // WITH explicit return type:
+     *   export function fetchKpiData(): Promise<KpiRow[]> {
+     *     return clickhouse.query<KpiRow>("SELECT ...");
+     *   }
+     *
+     * The explicit return type serves as documentation: "this API route handler
+     * returns a Promise that resolves to an array of KpiRow objects." It also
+     * catches implementation errors — if the function body accidentally returns
+     * the wrong shape, TypeScript flags it at the return statement, not at each
+     * call site.
+     *
+     * Only "warn" (not "error") because React component functions don't always
+     * benefit from explicit return types — JSX.Element inference is sufficient.
+     * The warning surfaces the decision without blocking the build.
+     */
     "@typescript-eslint/explicit-function-return-type": "warn"
   }
 }
